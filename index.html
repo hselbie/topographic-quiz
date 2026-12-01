@@ -51,6 +51,19 @@
   th { color:var(--muted); font-weight:600; }
   .legend { font-size:11px; color:var(--muted); }
   .big { font-size:42px; font-weight:800; color:var(--accent); }
+  .stats > div { position:relative; }
+  .streak { color:#ffb347; }
+  .streak b { color:#ffb347; }
+  .streak.hot { animation: pulse 0.9s ease-in-out infinite; }
+  @keyframes pulse { 50% { transform: scale(1.12); } }
+  .iconbtn { background:none; border:1px solid var(--border); border-radius:8px; color:var(--text); cursor:pointer; padding:2px 7px; font-size:14px; }
+  .pop { position:absolute; right:0; top:-2px; color:var(--good); font-weight:800; pointer-events:none; animation: pop 1.2s ease-out forwards; }
+  @keyframes pop { 0% { opacity:0; transform:translateY(8px) scale(.8); } 20% { opacity:1; transform:translateY(0) scale(1.2); } 100% { opacity:0; transform:translateY(-24px); } }
+  .bonus { color:#ffb347; font-weight:700; }
+  .confetti { position:fixed; inset:0; pointer-events:none; z-index:30; }
+  .daily { display:flex; align-items:center; gap:8px; margin:10px 0 2px; font-size:14px; cursor:pointer; }
+  .rank { font-size:20px; font-weight:800; margin:4px 0 2px; }
+  .recap { font-size:26px; letter-spacing:4px; margin:6px 0; }
 </style>
 </head>
 <body>
@@ -60,7 +73,9 @@
   <div class="stats">
     <div>Round <b id="roundLbl">–</b></div>
     <div>⏱ <b id="timer">0.0</b>s</div>
+    <div class="streak hidden" id="streakLbl" title="Consecutive full-mark rounds">🔥 <b id="streakNum">0</b> <span id="streakMult"></span></div>
     <div>Score <b id="scoreLbl">0</b></div>
+    <button class="iconbtn" id="muteBtn" title="Sound on/off">🔊</button>
   </div>
 </header>
 
@@ -111,8 +126,10 @@
       <li><b>Which way am I facing?</b> The view is locked and the compass hidden. Drag the bearing arrow on the map (or type a heading) — within <b>5°</b> = full marks, fading to zero at 45°. Harder tiers narrow the field of view.</li>
       <li>The sun's direction is printed on the map — lit and shaded slopes are a real clue. In heading rounds you can look ±60° either side of the mystery heading; the readout tells you how far you've turned.</li>
       <li>Named peaks (▲) are on the map. The <b>💡 hint</b> labels the peaks visible in the 3D view — costs 40% of the round's points.</li>
+      <li>🔥 <b>Streaks:</b> full marks in a row build a multiplier — ×1.1 on the 2nd, up to ×1.5. Anything less resets it.</li>
       <li>Keyboard: <b>A–F</b> to answer, <b>←/→</b> nudge heading, <b>Enter</b> to confirm / next round.</li>
     </ol>
+    <label class="daily"><input type="checkbox" id="dailyChk"> 📅 <b>Daily challenge</b> — the same 10 maps for everyone today</label>
     <div style="display:flex; gap:10px; align-items:center; margin-top:14px;">
       <button class="btn" id="startBtn">Start game</button>
     </div>
@@ -125,10 +142,13 @@
   <div class="card">
     <h2>Game over</h2>
     <div class="big" id="finalScore">0</div>
+    <div class="rank" id="finalRank"></div>
+    <div class="recap" id="recap"></div>
     <p id="finalSummary"></p>
     <div id="endHighScores"></div>
     <div style="display:flex; gap:10px; margin-top:14px;">
       <button class="btn" id="againBtn">Play again</button>
+      <button class="btn secondary" id="shareBtn">📋 Copy result</button>
     </div>
   </div>
 </div>
@@ -786,8 +806,95 @@ let pin = null;                       // {u,v} in Hard mode
 let qType = 'where';                  // 'where' | 'heading'
 let qPlan = [];                       // shuffled question types for this game
 let guessHeading = null;              // degrees, heading rounds
+let streak = 0, bestStreak = 0;       // consecutive full-mark rounds
+let daily = localStorage.getItem('topoquiz_daily') === '1';
+let seedBase = 0;                     // per-game seed; fixed per day in Daily mode
 const D = () => DIFFS[diffKey];
 animate();
+
+// ---------------------------------------------------------------------------
+// Juice: sound, confetti, score pops
+// ---------------------------------------------------------------------------
+let muted = localStorage.getItem('topoquiz_muted') === '1';
+let actx = null;
+function beep(notes, type = 'sine', dur = 0.12, vol = 0.15) {
+  if (muted) return;
+  try { actx ??= new (window.AudioContext || window.webkitAudioContext)(); } catch { return; }
+  const t0 = actx.currentTime;
+  notes.forEach((f, i) => {
+    const o = actx.createOscillator(), g = actx.createGain(), s = t0 + i * dur * 0.8;
+    o.type = type; o.frequency.value = f;
+    g.gain.setValueAtTime(0.0001, s);
+    g.gain.exponentialRampToValueAtTime(vol, s + 0.01);
+    g.gain.exponentialRampToValueAtTime(0.0001, s + dur);
+    o.connect(g).connect(actx.destination);
+    o.start(s); o.stop(s + dur + 0.02);
+  });
+}
+const SFX = {
+  good:   () => beep([523, 659, 784, 1047], 'triangle', 0.13),
+  close:  () => beep([440, 554], 'triangle', 0.14),
+  bad:    () => beep([220, 165], 'sawtooth', 0.18, 0.06),
+  streak: () => beep([784, 1047, 1319, 1568], 'square', 0.08, 0.05),
+  fanfare:() => beep([523, 659, 784, 659, 784, 1047], 'triangle', 0.16),
+};
+function setMuted(m) {
+  muted = m;
+  localStorage.setItem('topoquiz_muted', m ? '1' : '0');
+  $('muteBtn').textContent = m ? '🔇' : '🔊';
+}
+$('muteBtn').onclick = () => setMuted(!muted);
+setMuted(muted);
+
+function confetti(count = 140) {
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const c = document.createElement('canvas');
+  c.className = 'confetti'; c.width = innerWidth; c.height = innerHeight;
+  document.body.appendChild(c);
+  const g = c.getContext('2d'), cols = ['#4cc9f0', '#3ddc84', '#ffe08a', '#ff5c7a', '#b388ff', '#ffb347'];
+  const ps = Array.from({ length: count }, () => ({
+    x: innerWidth / 2 + (Math.random() - 0.5) * 240, y: innerHeight * 0.35,
+    vx: (Math.random() - 0.5) * 16, vy: -Math.random() * 15 - 4,
+    r: Math.random() * 7 + 4, c: cols[Math.random() * cols.length | 0], a: Math.random() * 6,
+  }));
+  const t0 = performance.now();
+  (function frame(t) {
+    const k = (t - t0) / 1800;
+    g.clearRect(0, 0, c.width, c.height);
+    ps.forEach(p => {
+      p.x += p.vx; p.y += p.vy; p.vy += 0.45; p.vx *= 0.99; p.a += 0.2;
+      g.save(); g.globalAlpha = Math.max(0, 1 - k); g.translate(p.x, p.y); g.rotate(p.a);
+      g.fillStyle = p.c; g.fillRect(-p.r / 2, -p.r / 4, p.r, p.r / 2); g.restore();
+    });
+    if (k < 1) requestAnimationFrame(frame); else c.remove();
+  })(t0);
+}
+
+function popScore(n) {
+  const el = document.createElement('div');
+  el.className = 'pop'; el.textContent = `+${n}`;
+  $('scoreLbl').parentElement.appendChild(el);
+  setTimeout(() => el.remove(), 1200);
+}
+
+// Multiplier for a full-mark answer given the streak so far: x1.0, x1.1 ... capped at x1.5
+const streakMult = () => 1 + 0.1 * Math.min(streak, 5);
+function updateStreak() {
+  $('streakLbl').classList.toggle('hidden', streak < 1);
+  $('streakLbl').classList.toggle('hot', streak >= 3);
+  $('streakNum').textContent = streak;
+  $('streakMult').textContent = `· next ×${streakMult().toFixed(1)}`;
+}
+
+// Daily challenge: seed everything from the UTC date + difficulty
+const todayStr = () => new Date().toISOString().slice(0, 10);
+function hashStr(s) { let h = 2166136261; for (const ch of s) { h ^= ch.charCodeAt(0); h = Math.imul(h, 16777619); } return h >>> 0; }
+$('dailyChk').checked = daily;
+$('dailyChk').onchange = () => {
+  daily = $('dailyChk').checked;
+  localStorage.setItem('topoquiz_daily', daily ? '1' : '0');
+  $('highScores').innerHTML = highScoreTable();
+};
 
 function setDifficulty(k) {
   diffKey = k;
@@ -799,12 +906,15 @@ function setDifficulty(k) {
 setDifficulty(diffKey);
 
 function startGame() {
-  round = 0; score = 0; results = [];
-  setSun(120 + Math.random() * 120);   // somewhere in the southern sky, SE..SW
+  round = 0; score = 0; results = []; streak = 0; bestStreak = 0;
+  updateStreak();
+  seedBase = daily ? hashStr(`${todayStr()}|${diffKey}`) : (Date.now() >>> 0);
+  const gameRand = mulberry32(seedBase ^ 0x9e3779b9);
+  setSun(120 + gameRand() * 120);   // somewhere in the southern sky, SE..SW
   // Half of each question type, shuffled
   qPlan = [];
   for (let i = 0; i < ROUNDS; i++) qPlan.push(i < ROUNDS / 2 ? 'where' : 'heading');
-  for (let i = qPlan.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [qPlan[i], qPlan[j]] = [qPlan[j], qPlan[i]]; }
+  for (let i = qPlan.length - 1; i > 0; i--) { const j = Math.floor(gameRand() * (i + 1)); [qPlan[i], qPlan[j]] = [qPlan[j], qPlan[i]]; }
   $('scoreLbl').textContent = '0';
   $('startOverlay').classList.add('hidden');
   $('endOverlay').classList.add('hidden');
@@ -816,7 +926,7 @@ function nextRound() {
   if (round > ROUNDS) return endGame();
   answered = false; pin = null; guessHeading = null;
   qType = qPlan[round - 1] || 'where';
-  const seed = (Date.now() ^ (round * 7919)) >>> 0;
+  const seed = (seedBase + round * 7919) >>> 0;
   const rand = mulberry32(seed + 17);
   heights = generateTerrain(seed);
   const d = D();
@@ -840,7 +950,7 @@ function nextRound() {
   $('viewTitle').textContent = isHeading ? '3D view — mystery heading' : '3D view from the mystery point';
   $('viewLegend').textContent = isHeading ? 'Drag to look ±60°' : 'Drag to look around';
   $('viewHint').textContent = isHeading ? 'Answer = the heading you started facing' : 'You can rotate but not move';
-  $('roundLbl').textContent = `${round} / ${ROUNDS} · ${d.label}`;
+  $('roundLbl').textContent = `${round} / ${ROUNDS} · ${daily ? '📅 Daily ' : ''}${d.label}`;
   $('feedback').innerHTML = isHeading
     ? `<span id="feedbackText">Drag the arrow on the map to the direction you're looking (or type a heading), then <b>Confirm</b>.</span>`
     : d.freeClick
@@ -902,9 +1012,24 @@ function finishRound(pts, correct, elapsed, msg, reveal) {
   clearInterval(timerId);
   $('hintBtn').disabled = true;
   $('hintText').innerHTML = `🔍 Reveal — the peaks you can see are now labelled${qType === 'heading' ? ' and the compass is live' : ''}. Look around to see what you missed.`;
+  // Streak multiplier applies to full-mark rounds; anything less resets it
+  if (correct) {
+    const mult = streakMult();
+    const bonus = Math.round(pts * (mult - 1));
+    if (bonus > 0) { pts += bonus; msg += ` <span class="bonus">🔥 ×${mult.toFixed(1)} streak +${bonus}</span>`; }
+    streak++; bestStreak = Math.max(bestStreak, streak);
+    if (streak >= 3) SFX.streak(); else SFX.good();
+    confetti(streak >= 3 ? 220 : 140);
+  } else {
+    if (streak >= 3) msg += ` <span class="bonus">— 🔥 ${streak}-streak ended</span>`;
+    streak = 0;
+    (pts > 0 ? SFX.close : SFX.bad)();
+  }
+  updateStreak();
   score += pts;
   results.push({ round, correct, elapsed, pts });
   $('scoreLbl').textContent = score;
+  if (pts > 0) popScore(pts);
   redrawMap(reveal);
   $('feedback').innerHTML = `<span>${msg}</span><button class="btn" id="nextBtn">${round >= ROUNDS ? 'See results' : 'Next round →'}</button>`;
   $('nextBtn').onclick = nextRound;
@@ -977,15 +1102,33 @@ function endGame() {
   clearInterval(timerId);
   const correctCount = results.filter(r => r.correct).length;
   const avg = results.reduce((s, r) => s + r.elapsed, 0) / Math.max(1, results.length);
+  const prevBest = loadHighScores()[0]?.score ?? 0;
   $('finalScore').textContent = score;
-  $('finalSummary').textContent = `${D().label} · ${correctCount} / ${ROUNDS} full marks · average ${avg.toFixed(1)}s per round`;
+  $('finalRank').textContent = rankFor(score);
+  $('recap').textContent = recapEmoji();
+  $('finalSummary').textContent = `${daily ? `📅 Daily ${todayStr()} · ` : ''}${D().label} · ${correctCount} / ${ROUNDS} full marks · best streak 🔥${bestStreak} · average ${avg.toFixed(1)}s per round` +
+    (score > prevBest ? ' · 🏆 New personal best!' : '');
   saveHighScore(score, correctCount);
   $('endHighScores').innerHTML = highScoreTable();
   $('endOverlay').classList.remove('hidden');
+  updateStreak();
+  $('streakLbl').classList.add('hidden');
+  if (score > prevBest) { SFX.fanfare(); confetti(260); }
 }
 
-// High scores (localStorage, per difficulty)
-const hsKey = () => `topoquiz_scores_${diffKey}`;
+const RANKS = [[9000, '🏔️ Master Cartographer'], [7500, '🧭 Summit Navigator'], [6000, '🥾 Trail Guide'],
+               [4000, '🗺️ Weekend Hiker'], [2000, '🌲 Wandering Scout'], [0, '😵 Lost Tourist']];
+const rankFor = s => RANKS.find(([min]) => s >= min)[1];
+const recapEmoji = () => results.map(r => r.correct ? '🎯' : r.pts > 0 ? '👍' : '❌').join('');
+$('shareBtn').onclick = async () => {
+  const text = `🗻 Topographic Quiz · ${daily ? `Daily ${todayStr()} · ` : ''}${D().label}\n${recapEmoji()}\n${score} pts · ${rankFor(score)} · best streak 🔥${bestStreak}`;
+  try { await navigator.clipboard.writeText(text); $('shareBtn').textContent = '✅ Copied!'; }
+  catch { prompt('Copy your result:', text); }
+  setTimeout(() => $('shareBtn').textContent = '📋 Copy result', 1500);
+};
+
+// High scores (localStorage, per difficulty; Daily kept separate)
+const hsKey = () => `topoquiz_scores_${daily ? 'daily_' : ''}${diffKey}`;
 function loadHighScores() { try { return JSON.parse(localStorage.getItem(hsKey()) || '[]'); } catch { return []; } }
 function saveHighScore(s, c) {
   const list = loadHighScores();
@@ -995,8 +1138,9 @@ function saveHighScore(s, c) {
 }
 function highScoreTable() {
   const list = loadHighScores();
-  if (!list.length) return `<p class="legend" style="margin-top:10px">No ${D().label} scores yet.</p>`;
-  return `<table><tr><th colspan="4">Best ${D().label} scores</th></tr><tr><th>#</th><th>Score</th><th>Full marks</th><th>Date</th></tr>` +
+  const label = `${daily ? 'Daily ' : ''}${D().label}`;
+  if (!list.length) return `<p class="legend" style="margin-top:10px">No ${label} scores yet.</p>`;
+  return `<table><tr><th colspan="4">Best ${label} scores</th></tr><tr><th>#</th><th>Score</th><th>Full marks</th><th>Date</th></tr>` +
     list.map((r, i) => `<tr><td>${i + 1}</td><td><b>${r.score}</b></td><td>${r.correct}/${ROUNDS}</td><td>${r.date}</td></tr>`).join('') + `</table>`;
 }
 
